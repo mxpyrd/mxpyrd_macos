@@ -261,7 +261,9 @@ func (s *Session) run(ctx context.Context, peerText, password string, o Options)
 		client.SetAudioEnabled(want)
 	}
 	if o.MaxKbps > 0 || o.MaxWidth > 0 || o.FPS > 0 {
-		st := session.PresetSettings(1)
+		// Mac 屏幕大、网络多为局域网：默认「清晰」档（原分辨率、质量 95），
+		// 手机端沿用的「均衡」档（质量 80）在 Mac 上发糊。
+		st := session.PresetSettings(2)
 		if o.MaxWidth > 0 {
 			st.MaxWidth = o.MaxWidth
 		}

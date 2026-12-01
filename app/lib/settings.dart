@@ -19,9 +19,10 @@ class Settings {
   bool udp = true;
   int maxKbps = 0; // 0 = auto
   int maxWidth = 0; // 0 = full
-  int fps = 30;
+  int fps = 60;
   bool cmdAsCtrl = true; // ⌘ 当作 Ctrl（⌘C = Ctrl+C）；关 = ⌘ 当作 Win 键
   bool audio = true; // 播放对方的声音（只播当前标签）
+  bool autoClipboard = true; // Mac 复制的文字自动发到前台标签
 
   static const _k = 'settings_v1';
 
@@ -44,8 +45,11 @@ class Settings {
       s.maxKbps = m['maxKbps'] ?? s.maxKbps;
       s.maxWidth = m['maxWidth'] ?? s.maxWidth;
       s.fps = m['fps'] ?? s.fps;
+      // 0.2.x 及以前默认 30 帧；没手动改过的升到 60。
+      if (m['fps60'] != true && s.fps == 30) s.fps = 60;
       s.cmdAsCtrl = m['cmdAsCtrl'] ?? s.cmdAsCtrl;
       s.audio = m['audio'] ?? s.audio;
+      s.autoClipboard = m['autoClipboard'] ?? s.autoClipboard;
     } catch (_) {}
     return s;
   }
@@ -67,8 +71,10 @@ class Settings {
         'maxKbps': maxKbps,
         'maxWidth': maxWidth,
         'fps': fps,
+        'fps60': true,
         'cmdAsCtrl': cmdAsCtrl,
         'audio': audio,
+        'autoClipboard': autoClipboard,
       }),
     );
   }
@@ -374,6 +380,14 @@ class _SettingsPageState extends State<SettingsPage> {
               ),
               value: s.audio,
               onChanged: (v) => setState(() => s.audio = v),
+            ),
+            SwitchListTile(
+              title: const Text('自动同步剪贴板'),
+              subtitle: const Text(
+                '开：Mac 上复制的文字自动到当前标签的电脑，直接 Ctrl+V 粘贴；对方复制的文字始终自动到 Mac',
+              ),
+              value: s.autoClipboard,
+              onChanged: (v) => setState(() => s.autoClipboard = v),
             ),
             const Padding(
               padding: EdgeInsets.fromLTRB(16, 16, 16, 24),

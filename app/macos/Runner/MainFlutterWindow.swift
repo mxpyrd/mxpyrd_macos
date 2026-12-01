@@ -420,6 +420,12 @@ final class VideoDecoder: NSObject, FlutterTexture {
   private let lock = NSLock()
   private var latest: CVPixelBuffer?
   private var pending = 0
+  // Diagnostics, logged every 10 s on the decoder queue.
+  private var statIn = 0
+  private var statOut = 0
+  private var statMs = 0.0
+  private var statMax = 0.0
+  private var statSince = CACurrentMediaTime()
 
   init(registry: FlutterTextureRegistry, needKey: @escaping () -> Void) {
     self.registry = registry
@@ -458,6 +464,7 @@ final class VideoDecoder: NSObject, FlutterTexture {
         return
       }
       self.decode(data, key: key)
+      self.report()
     }
   }
 
@@ -472,7 +479,19 @@ final class VideoDecoder: NSObject, FlutterTexture {
 
   // MARK: decoding
 
+  private func report() {
+    let now = CACurrentMediaTime()
+    guard now - statSince >= 10 else { return }
+    let sec = now - statSince
+    let avg = statOut > 0 ? statMs / Double(statOut) : 0
+    log(String(format: "解码统计：收到 %.1f 帧/秒，出图 %.1f 帧/秒，解码平均 %.1f ms，最长 %.1f ms（%dx%d %@）",
+               Double(statIn) / sec, Double(statOut) / sec, avg, statMax, width, height, codec == 2 ? "H.265" : "H.264"))
+    statIn = 0; statOut = 0; statMs = 0; statMax = 0; statSince = now
+  }
+
   private func decode(_ data: Data, key: Bool) {
+    statIn += 1
+    let t0 = CACurrentMediaTime()
     let nals = Self.splitNals(data)
     if dirty || session == nil {
       guard key else { waitKey = true; return }
@@ -521,15 +540,26 @@ final class VideoDecoder: NSObject, FlutterTexture {
         self.needKey()
         return
       }
+      let ms = (CACurrentMediaTime() - t0) * 1000
       self.lock.lock()
       self.latest = image
       self.lock.unlock()
+      self.queue.async {
+        self.statOut += 1
+        self.statMs += ms
+        if ms > self.statMax { self.statMax = ms }
+      }
       if let r = self.registry { r.textureFrameAvailable(self.textureId) }
     }
     if st == kVTInvalidSessionErr {
       dirty = true
       needKey()
+      return
     }
+    // VideoToolbox may hold decoded pictures back for reordering when the
+    // stream does not say it has no B-frames; push this one out now so the
+    // picture is never a few frames late.
+    VTDecompressionSessionFinishDelayedFrames(s)
   }
 
   private func nalType(_ n: Data) -> Int {

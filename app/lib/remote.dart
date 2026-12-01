@@ -68,6 +68,14 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   String stats = '';
   Timer? statsTimer;
 
+  // Clipboard: like Windows remote desktop, text copied on the Mac reaches
+  // the tab in front by itself (checked every 0.7 s). [_clipSeen] is the
+  // last text this tab sent or received, so nothing is sent twice and text
+  // from the host is not echoed back.
+  Timer? _clipTimer;
+  String? _clipSeen;
+  bool _clipBusy = false;
+
   // Sound: the user's toolbar switch for this tab; it only plays while the
   // tab is in front.
   bool audioSupported = false;
@@ -191,6 +199,10 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
           everConnected = true;
           Log.instance.add('${widget.peer}：$status');
           if (widget.active) focus.requestFocus();
+          _clipTimer ??= Timer.periodic(
+            const Duration(milliseconds: 700),
+            (_) => _pollClipboard(),
+          );
           statsTimer ??= Timer.periodic(const Duration(seconds: 1), (_) async {
             final ss = sess;
             if (ss == null) return;
@@ -218,6 +230,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                 : '${widget.peer} 连接失败：$status',
           );
           statsTimer?.cancel();
+          _clipTimer?.cancel();
           keys.releaseAll();
           _reportClosed(status);
         }
@@ -242,7 +255,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         if (shape != cursorShape) setState(() => cursorShape = shape);
         break;
       case 'clipboard':
-        Clipboard.setData(ClipboardData(text: d['text'] as String));
+        final t = d['text'] as String;
+        _clipSeen = t;
+        Clipboard.setData(ClipboardData(text: t));
         break;
     }
   }
@@ -250,6 +265,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   /// The user disconnects this tab.
   void _leave() {
     statsTimer?.cancel();
+    _clipTimer?.cancel();
     keys.releaseAll();
     _releaseButtons();
     _reportClosed(null);
@@ -272,6 +288,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     WidgetsBinding.instance.removeObserver(this);
     sub?.cancel();
     statsTimer?.cancel();
+    _clipTimer?.cancel();
     keys.releaseAll();
     _releaseButtons();
     sess?.close();
@@ -452,12 +469,33 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     focus.requestFocus();
   }
 
+  /// Sends the Mac clipboard to the host when it changed (tab in front only).
+  Future<void> _pollClipboard() async {
+    if (_clipBusy || !widget.active || !widget.settings.autoClipboard) return;
+    final ss = sess;
+    if (ss == null || state != CoreState.connected) return;
+    _clipBusy = true;
+    try {
+      final d = await Clipboard.getData('text/plain');
+      final t = d?.text ?? '';
+      if (t.isEmpty || t == _clipSeen || t.length > 128 * 1024) return;
+      _clipSeen = t;
+      ss.sendClipboard(t);
+    } catch (_) {
+    } finally {
+      _clipBusy = false;
+    }
+  }
+
   Future<void> _sendClipboard() async {
     final d = await Clipboard.getData('text/plain');
     final t = d?.text ?? '';
     if (t.isEmpty) {
       _toast('本机剪贴板没有文字');
+    } else if (sess == null || state != CoreState.connected) {
+      _toast('还没连上，发送失败');
     } else {
+      _clipSeen = t;
       sess?.sendClipboard(t);
       _toast('已发送到对方剪贴板');
     }
