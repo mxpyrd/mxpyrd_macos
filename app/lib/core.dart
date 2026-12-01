@@ -1,3 +1,4 @@
+import 'dart:convert';
 // Thin wrapper over the native plugin (Swift, macos/Runner/MainFlutterWindow.swift),
 // which in turn drives the Go core (Mxpyrdcore.framework) and the
 // VideoToolbox decoder.
@@ -115,6 +116,23 @@ class CoreSession {
 
   Future<void> close() => _call('close');
   Future<String> stats() async => (await _call<String>('stats')) ?? '';
+
+  /// Status bar figures (JSON from the Go core); replaces [stats], since
+  /// each call starts a new 1 s sample.
+  Future<Map<String, dynamic>> status() async {
+    final t = await _call<String>('status') ?? '';
+    if (t.isEmpty) return {};
+    try {
+      return jsonDecode(t) as Map<String, dynamic>;
+    } catch (_) {
+      return {};
+    }
+  }
+
+  /// This Mac's decoder over the last second.
+  Future<Map<String, dynamic>> decodeInfo() async => Map<String, dynamic>.from(
+    await _call<Map<Object?, Object?>>('decodeInfo') ?? const {},
+  );
   Future<String> audioText() async => (await _call<String>('audioText')) ?? '';
   void setAudio(bool on) => _call('setAudio', {'on': on});
 

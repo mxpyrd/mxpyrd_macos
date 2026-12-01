@@ -66,6 +66,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   int cursorShape = 0; // session.CursorShape: 0 箭头 1 忙 2 手 3 十字 4 I 形 5 隐藏
   bool mobilePeer = false; // the host is an Android phone
   String stats = '';
+  Map<String, dynamic> status_ = {};
+  Map<String, dynamic> decode = {};
   Timer? statsTimer;
 
   // Clipboard: like Windows remote desktop, text copied on the Mac reaches
@@ -206,7 +208,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
           statsTimer ??= Timer.periodic(const Duration(seconds: 1), (_) async {
             final ss = sess;
             if (ss == null) return;
-            final t = await ss.stats();
+            final st = await ss.status();
+            final dec = await ss.decodeInfo();
             final m = await ss.peerIsMobile();
             final a = audioSupported ? await ss.audioText() : '';
             if (!mounted) return;
@@ -218,7 +221,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
               );
             }
             setState(() {
-              stats = t;
+              status_ = st;
+              decode = dec;
+              stats = _summary(st);
               mobilePeer = m;
               audioText = a;
             });
@@ -603,7 +608,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
             const SizedBox(width: 6),
             Expanded(
               child: Text(
-                stats.isEmpty ? widget.peer : '${widget.peer} · $stats',
+                stats.isEmpty || widget.settings.statusBar
+                    ? widget.peer
+                    : '${widget.peer} · $stats',
                 style: const TextStyle(color: Colors.white70, fontSize: 12),
                 overflow: TextOverflow.ellipsis,
               ),
@@ -660,6 +667,174 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       ),
     );
   }
+
+  /// One-line summary for the toolbar when the status bar is off.
+  static String _summary(Map<String, dynamic> st) {
+    if (st.isEmpty) return '';
+    num n(String k) => (st[k] as num?) ?? 0;
+    var t =
+        '${n('w')}x${n('h')} ${n('fps').round()} fps ${n('kbs').round()} KB/s ${n('rtt')} ms';
+    if (st['udp'] == true) t += ' UDP';
+    return '$t · ${st['path'] ?? ''}';
+  }
+
+  static String _mbps(num kbps) => kbps >= 1000
+      ? '${(kbps / 1000).toStringAsFixed(1)} Mbps'
+      : '${kbps.round()} kbps';
+
+  /// The status bar under the picture, like the Windows viewer: short
+  /// badges, the details on hover, a click copies them.
+  Widget _statusBar() {
+    final st = status_;
+    num n(Map<String, dynamic> m, String k) => (m[k] as num?) ?? 0;
+    final h = (st['host'] as Map?)?.cast<String, dynamic>() ?? const {};
+    final has = h.isNotEmpty;
+    final items = <(IconData, String, String)>[];
+
+    // Route.
+    final path = (st['path'] as String?) ?? '';
+    final udp = st['udp'] == true;
+    items.add((
+      Icons.route,
+      path.isEmpty ? '连接中' : '$path${udp ? ' · UDP' : ' · TCP'}',
+      '路线：${path.isEmpty ? '未知' : path}\n'
+          '画面传输：${udp ? 'UDP（丢包靠冗余修复）' : 'TCP'}'
+          '${udp ? '\nUDP 修复 ${n(st, 'repaired')} 帧，放弃 ${n(st, 'lost')} 帧' : ''}',
+    ));
+
+    // Latency.
+    final rtt = n(st, 'rtt');
+    final q = n(h, 'qm');
+    items.add((
+      Icons.timer_outlined,
+      '延迟 $rtt ms',
+      '往返延迟：$rtt ms${has ? '\n发送排队：比基线多 $q ms' : ''}',
+    ));
+
+    // Picture.
+    final w = n(st, 'w'), hh = n(st, 'h');
+    items.add((
+      Icons.aspect_ratio,
+      w > 0 ? '$w×$hh' : '—',
+      has
+          ? '对方屏幕：${n(h, 'nw')}×${n(h, 'nh')}\n'
+                '实际发送：${n(h, 'sw')}×${n(h, 'sh')}\n'
+                '宽度上限：${n(h, 'uw') == 0 ? '原分辨率' : n(h, 'uw')}'
+                '${n(h, 'wc') > 0 ? '（编码器限制 ${n(h, 'wc')}）' : ''}\n'
+                '画质档：${const ['流畅', '均衡', '清晰'][n(h, 'l').clamp(0, 2).toInt()]}'
+          : '画面：$w×$hh',
+    ));
+
+    // Frame rate.
+    final fps = n(st, 'fps');
+    items.add((
+      Icons.speed,
+      has ? '${fps.round()}/${n(h, 'f')} fps' : '${fps.round()} fps',
+      '收到：${fps.toStringAsFixed(1)} 帧/秒'
+          '${has ? '\n对方目标：${n(h, 'f')} 帧/秒（上限 ${n(h, 'uf')}）\n对方编出：${n(h, 'ef').toStringAsFixed(1)} 帧/秒' : ''}'
+          '${decode.isNotEmpty ? '\n本机出图：${n(decode, 'outFps').toStringAsFixed(1)} 帧/秒' : ''}',
+    ));
+
+    // Bitrate.
+    final kbs = n(st, 'kbs');
+    final real = kbs * 8 * 1.024; // KB/s → kbps
+    final target = n(h, 'k');
+    items.add((
+      Icons.network_check,
+      target > 0 ? '${_mbps(real)} / ${_mbps(target)}' : _mbps(real),
+      '实收：${_mbps(real)}（${kbs.round()} KB/s）'
+          '${target > 0 ? '\n目标码率：${_mbps(target)}' : ''}',
+    ));
+
+    // Encoder.
+    if (has) {
+      final codec = (h['c'] as String?) ?? '';
+      final enc = (h['e'] as String?) ?? '';
+      final hw = h['hw'] == true;
+      items.add((
+        Icons.memory,
+        '编码 $codec ${hw ? '硬' : '软'}',
+        '对方编码：$codec${enc.isEmpty ? '' : '（$enc）'}，${hw ? '显卡硬件编码' : '软件编码'}\n'
+            '采集：${n(h, 'cm').toStringAsFixed(1)} ms/帧'
+            '${(h['b'] as String?)?.isNotEmpty == true ? '（${h['b']}）' : ''}\n'
+            '编码：${n(h, 'em').toStringAsFixed(1)} ms/帧',
+      ));
+    }
+
+    // Decoder.
+    if (decode.isNotEmpty) {
+      final avg = n(decode, 'avgMs');
+      items.add((
+        Icons.developer_board,
+        '解码 ${decode['codec']} ${avg.toStringAsFixed(1)} ms',
+        '本机解码：${decode['name']} ${decode['codec']}（系统硬件解码）\n'
+            '平均 ${avg.toStringAsFixed(1)} ms/帧，最长 ${n(decode, 'maxMs').toStringAsFixed(1)} ms\n'
+            '收到 ${n(decode, 'inFps').toStringAsFixed(1)} 帧/秒，出图 ${n(decode, 'outFps').toStringAsFixed(1)} 帧/秒',
+      ));
+    }
+
+    // Adaptive control.
+    if (has && h['qe'] == true) {
+      final r = n(h, 'r');
+      final cut = r < 0.99;
+      items.add((
+        cut ? Icons.trending_down : Icons.check_circle_outline,
+        cut ? '自适应 ${(r * 100).round()}%' : '网络正常',
+        cut
+            ? '网络跟不上，对方自动降到 ${(r * 100).round()}%（排队多 $q ms）'
+            : '自适应调节开启，目前没有降画质',
+      ));
+    }
+
+    // Sound.
+    if (audioSupported && audioOn && audioText.isNotEmpty) {
+      items.add((Icons.volume_up, '声音', audioText));
+    }
+
+    return Container(
+      height: 24,
+      color: const Color(0xFF202225),
+      padding: const EdgeInsets.symmetric(horizontal: 6),
+      child: SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        child: Row(
+          children: [
+            for (final it in items)
+              Tooltip(
+                message: '${it.$3}\n（单击复制）',
+                waitDuration: const Duration(milliseconds: 300),
+                child: InkWell(
+                  onTap: () {
+                    Clipboard.setData(ClipboardData(text: it.$3));
+                    _clipSeen = it.$3; // not pushed to the host
+                    _toast('已复制');
+                    focus.requestFocus();
+                  },
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    child: Row(
+                      children: [
+                        Icon(it.$1, size: 13, color: Colors.white54),
+                        const SizedBox(width: 4),
+                        Text(
+                          it.$2,
+                          style: const TextStyle(
+                            color: Colors.white70,
+                            fontSize: 11.5,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  bool get _showStatus => widget.settings.statusBar && everConnected;
 
   MouseCursor get _cursor {
     if (!_live) return SystemMouseCursors.basic;
@@ -756,12 +931,15 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                     top: kTabStripHeight,
                     child: _bar(),
                   ),
+                if (barShown && _showStatus)
+                  Positioned(left: 0, right: 0, bottom: 0, child: _statusBar()),
               ],
             )
           : Column(
               children: [
                 _bar(),
                 Expanded(child: _screen()),
+                if (_showStatus) _statusBar(),
               ],
             ),
     );

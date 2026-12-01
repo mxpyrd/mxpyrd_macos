@@ -23,6 +23,7 @@ class Settings {
   bool cmdAsCtrl = true; // ⌘ 当作 Ctrl（⌘C = Ctrl+C）；关 = ⌘ 当作 Win 键
   bool audio = true; // 播放对方的声音（只播当前标签）
   bool autoClipboard = true; // Mac 复制的文字自动发到前台标签
+  bool statusBar = true; // 远程画面下方的状态栏（像 Windows 端）
 
   static const _k = 'settings_v1';
 
@@ -50,6 +51,7 @@ class Settings {
       s.cmdAsCtrl = m['cmdAsCtrl'] ?? s.cmdAsCtrl;
       s.audio = m['audio'] ?? s.audio;
       s.autoClipboard = m['autoClipboard'] ?? s.autoClipboard;
+      s.statusBar = m['statusBar'] ?? s.statusBar;
     } catch (_) {}
     return s;
   }
@@ -75,6 +77,7 @@ class Settings {
         'cmdAsCtrl': cmdAsCtrl,
         'audio': audio,
         'autoClipboard': autoClipboard,
+        'statusBar': statusBar,
       }),
     );
   }
@@ -388,6 +391,14 @@ class _SettingsPageState extends State<SettingsPage> {
               ),
               value: s.autoClipboard,
               onChanged: (v) => setState(() => s.autoClipboard = v),
+            ),
+            SwitchListTile(
+              title: const Text('显示状态栏'),
+              subtitle: const Text(
+                '远程画面下方显示路线、画面、帧率、码率、编码、解码、延迟；鼠标停在上面看详情，单击复制',
+              ),
+              value: s.statusBar,
+              onChanged: (v) => setState(() => s.statusBar = v),
             ),
             const Padding(
               padding: EdgeInsets.fromLTRB(16, 16, 16, 24),

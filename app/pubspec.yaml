@@ -2,7 +2,7 @@ name: mxpyrd_macos
 description: "墨雪飘影远程 macOS 控制端（控制 Windows 电脑和安卓手机）"
 publish_to: 'none'
 
-version: 0.3.0+3
+version: 0.3.0+4
 
 environment:
   sdk: ^3.14.0

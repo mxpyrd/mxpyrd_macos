@@ -9,11 +9,17 @@ import 'core.dart';
 
 /// Chinese run log, same format as the desktop mxpy_rd log:
 /// "2006-01-02 15:04:05  消息" in the file, "15:04:05  消息" on screen.
-/// One file per app start: ~/Library/Application Support/cn.mxpy.rd.macos/logs/mxpy_rd_macos_YYYYMMDD_HHMMSS.log,
-/// the newest 10 are kept.
+/// Like the Windows side (v1.25.0): one file per day,
+/// ~/Library/Application Support/cn.mxpy.rd.macos/logs/mxpy_rd_macos_YYYYMMDD.log;
+/// at start, files older than [keepDays] days go, then the oldest ones until
+/// the folder is under [maxMB]. Per-launch files of v0.1-v0.3
+/// (…_YYYYMMDD_HHMMSS.log) are merged into their day's file once.
 class Log {
   Log._();
   static final Log instance = Log._();
+
+  static const keepDays = 7;
+  static const maxMB = 100;
 
   final List<String> lines = [];
   final _changes = StreamController<void>.broadcast();
@@ -21,6 +27,8 @@ class Log {
   // Written synchronously so the last lines survive a crash (v0.4.0).
   RandomAccessFile? _file;
   String path = '';
+  String _dir = '';
+  String _day = '';
   StreamSubscription<CoreEvent>? _sub;
 
   static String _two(int v) => v.toString().padLeft(2, '0');
@@ -28,30 +36,21 @@ class Log {
       '${_two(t.hour)}:${_two(t.minute)}:${_two(t.second)}';
   static String _date(DateTime t) =>
       '${t.year}-${_two(t.month)}-${_two(t.day)}';
+  static String _dayKey(DateTime t) =>
+      '${t.year}${_two(t.month)}${_two(t.day)}';
+  static final _dailyName = RegExp(r'mxpy_rd_macos_(\d{8})\.log$');
+  static final _launchName = RegExp(r'mxpy_rd_macos_(\d{8})_\d{6}\.log$');
 
   Future<void> init() async {
+    final notes = <String>[];
     try {
       final dir = Directory(
         '${(await getApplicationSupportDirectory()).path}/logs',
       );
       await dir.create(recursive: true);
-      final now = DateTime.now();
-      final name =
-          'mxpy_rd_macos_${now.year}${_two(now.month)}${_two(now.day)}_${_two(now.hour)}${_two(now.minute)}${_two(now.second)}.log';
-      path = '${dir.path}/$name';
-      _file = File(path).openSync(mode: FileMode.append);
-      final old =
-          dir
-              .listSync()
-              .whereType<File>()
-              .where((f) => f.path.endsWith('.log'))
-              .toList()
-            ..sort((a, b) => b.path.compareTo(a.path));
-      for (final f in old.skip(10)) {
-        try {
-          f.deleteSync();
-        } catch (_) {}
-      }
+      _dir = dir.path;
+      notes.addAll(_tidy(dir));
+      _open(DateTime.now());
     } catch (_) {}
     _sub = Core.instance.events.listen((e) {
       if (e.type == 'log') add(e.data['message'] as String? ?? '');
@@ -59,6 +58,9 @@ class Log {
     add(
       '程序启动：墨雪飘影远程 macOS 端 v${await Core.instance.version()}（${Platform.operatingSystem} ${Platform.operatingSystemVersion}）',
     );
+    for (final n in notes) {
+      add(n);
+    }
     // A crash report the previous run left behind (v0.4.0).
     final crash = await Core.instance.lastCrash();
     if (crash.isNotEmpty) {
@@ -69,10 +71,72 @@ class Log {
     }
   }
 
+  void _open(DateTime now) {
+    _file?.closeSync();
+    _day = _dayKey(now);
+    path = '$_dir/mxpy_rd_macos_$_day.log';
+    _file = File(path).openSync(mode: FileMode.append);
+  }
+
+  /// Merges old per-launch files and applies the age and size limits.
+  List<String> _tidy(Directory dir) {
+    final notes = <String>[];
+    List<File> logs() =>
+        dir
+            .listSync()
+            .whereType<File>()
+            .where((f) => f.path.endsWith('.log'))
+            .toList()
+          ..sort((a, b) => a.path.compareTo(b.path));
+
+    var merged = 0;
+    for (final f in logs()) {
+      final m = _launchName.firstMatch(f.path);
+      if (m == null) continue;
+      try {
+        File('${dir.path}/mxpy_rd_macos_${m.group(1)}.log')
+            .writeAsBytesSync(f.readAsBytesSync(), mode: FileMode.append);
+        f.deleteSync();
+        merged++;
+      } catch (_) {}
+    }
+    if (merged > 0) notes.add('日志改为每天一个文件：已把旧的 $merged 个按次文件合并进对应日期');
+
+    final today = DateTime.now();
+    final cut = _dayKey(today.subtract(const Duration(days: keepDays - 1)));
+    var removed = 0;
+    for (final f in logs()) {
+      final m = _dailyName.firstMatch(f.path);
+      if (m != null && m.group(1)!.compareTo(cut) < 0) {
+        try {
+          f.deleteSync();
+          removed++;
+        } catch (_) {}
+      }
+    }
+    final keep = logs();
+    var total = keep.fold<int>(0, (n, f) => n + f.lengthSync());
+    final todayName = 'mxpy_rd_macos_${_dayKey(today)}.log';
+    for (final f in keep) {
+      if (total <= maxMB << 20) break;
+      if (f.path.endsWith(todayName)) continue;
+      total -= f.lengthSync();
+      try {
+        f.deleteSync();
+        removed++;
+      } catch (_) {}
+    }
+    if (removed > 0) {
+      notes.add('日志清理：删除 $removed 个旧文件（保留 $keepDays 天、最多 $maxMB MB）');
+    }
+    return notes;
+  }
+
   void add(String msg) {
     if (msg.isEmpty) return;
     final now = DateTime.now();
     try {
+      if (_dir.isNotEmpty && _dayKey(now) != _day) _open(now);
       _file?.writeStringSync('${_date(now)} ${_time(now)}  $msg\n');
     } catch (_) {}
     lines.add('${_time(now)}  $msg');

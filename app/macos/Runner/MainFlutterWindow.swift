@@ -129,6 +129,8 @@ final class CorePlugin: NSObject, FlutterStreamHandler {
     case "connect": result(connect(peer: s("peer"), password: s("password"), a))
     case "close": closeConn(i("sid")); result(nil)
     case "stats": result(ss?.statsText() ?? "")
+    case "status": result(ss?.statusJSON() ?? "")
+    case "decodeInfo": result(c?.decoder.info() ?? [:])
     case "audioText": result(ss?.audioText() ?? "")
     case "setAudio": ss?.setAudio(b("on")); result(nil)
     case "peerIsMobile": result(ss?.peerIsMobile() ?? false)
@@ -420,12 +422,18 @@ final class VideoDecoder: NSObject, FlutterTexture {
   private let lock = NSLock()
   private var latest: CVPixelBuffer?
   private var pending = 0
-  // Diagnostics, logged every 10 s on the decoder queue.
+  // Diagnostics: a 1 s window for the status bar, logged every 60 s on the decoder queue.
   private var statIn = 0
   private var statOut = 0
   private var statMs = 0.0
   private var statMax = 0.0
   private var statSince = CACurrentMediaTime()
+  private var statRounds = 0
+  // Last 1 s window, read by the status bar.
+  private var infoOutFps = 0.0
+  private var infoInFps = 0.0
+  private var infoAvgMs = 0.0
+  private var infoMaxMs = 0.0
 
   init(registry: FlutterTextureRegistry, needKey: @escaping () -> Void) {
     self.registry = registry
@@ -481,12 +489,37 @@ final class VideoDecoder: NSObject, FlutterTexture {
 
   private func report() {
     let now = CACurrentMediaTime()
-    guard now - statSince >= 10 else { return }
+    guard now - statSince >= 1 else { return }
     let sec = now - statSince
     let avg = statOut > 0 ? statMs / Double(statOut) : 0
-    log(String(format: "解码统计：收到 %.1f 帧/秒，出图 %.1f 帧/秒，解码平均 %.1f ms，最长 %.1f ms（%dx%d %@）",
-               Double(statIn) / sec, Double(statOut) / sec, avg, statMax, width, height, codec == 2 ? "H.265" : "H.264"))
+    lock.lock()
+    infoInFps = Double(statIn) / sec
+    infoOutFps = Double(statOut) / sec
+    infoAvgMs = avg
+    infoMaxMs = statMax
+    lock.unlock()
+    statRounds += 1
+    if statRounds % 60 == 0 {
+      log(String(format: "解码统计：收到 %.1f 帧/秒，出图 %.1f 帧/秒，解码平均 %.1f ms，最长 %.1f ms（%dx%d %@）",
+                 infoInFps, infoOutFps, avg, statMax, width, height, codec == 2 ? "H.265" : "H.264"))
+    }
     statIn = 0; statOut = 0; statMs = 0; statMax = 0; statSince = now
+  }
+
+  /// Decoder figures for the status bar (last 1 s window).
+  func info() -> [String: Any] {
+    lock.lock()
+    defer { lock.unlock() }
+    let stale = CACurrentMediaTime() - statSince > 3
+    return [
+      "name": "VideoToolbox",
+      "hw": true,
+      "codec": codec == 2 ? "H.265" : "H.264",
+      "inFps": stale ? 0 : infoInFps,
+      "outFps": stale ? 0 : infoOutFps,
+      "avgMs": stale ? 0 : infoAvgMs,
+      "maxMs": stale ? 0 : infoMaxMs,
+    ]
   }
 
   private func decode(_ data: Data, key: Bool) {

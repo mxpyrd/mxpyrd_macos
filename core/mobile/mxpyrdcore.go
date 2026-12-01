@@ -11,6 +11,7 @@ package mxpyrdcore
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -332,6 +333,34 @@ func (s *Session) StatsText() string {
 		t += " UDP"
 	}
 	return t + " · " + s.path
+}
+
+// StatusJSON is everything the status bar shows, as JSON: this side's
+// receive figures plus the host's latest pipeline report ("host", present
+// only when the host sent one in the last 5 s). Call it instead of
+// StatsText, not beside it: each call starts a new 1 s sample.
+func (s *Session) StatusJSON() string {
+	c := s.c()
+	if c == nil {
+		return ""
+	}
+	st := c.Stats()
+	out := map[string]interface{}{
+		"path":     s.path,
+		"w":        st.Width,
+		"h":        st.Height,
+		"fps":      st.FPS,
+		"kbs":      st.KBps,
+		"rtt":      st.RTT.Milliseconds(),
+		"udp":      st.UDP,
+		"repaired": st.UDPRepaired,
+		"lost":     st.UDPLost,
+	}
+	if st.HasHost {
+		out["host"] = st.Host
+	}
+	b, _ := json.Marshal(out)
+	return string(b)
 }
 
 // --- input ----------------------------------------------------------------
