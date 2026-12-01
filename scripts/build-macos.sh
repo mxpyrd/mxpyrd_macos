@@ -40,6 +40,11 @@ SLICE=$(find build/core/Mxpyrdcore.xcframework -maxdepth 1 -type d -name 'macos-
 [ -n "$SLICE" ] || { echo "找不到 macOS 切片"; ls -R build/core; exit 1; }
 rm -rf app/macos/Frameworks && mkdir -p app/macos/Frameworks
 cp -R "$SLICE/Mxpyrdcore.framework" app/macos/Frameworks/
+# 静态框架里没有 libopus：把它并进框架的静态库，App 链接时才找得到 opus_* 符号
+FW_BIN=$(readlink -f app/macos/Frameworks/Mxpyrdcore.framework/Mxpyrdcore)
+libtool -static -o "$FW_BIN.merged" "$FW_BIN" build/opus/lib/libopus.a
+mv "$FW_BIN.merged" "$FW_BIN"
+lipo -info "$FW_BIN"
 echo "Go 核心：$SLICE"
 
 # 2. Flutter macOS 程序（Release 为通用二进制）
