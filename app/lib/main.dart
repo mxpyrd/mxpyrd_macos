@@ -1,6 +1,6 @@
 import 'package:flutter/material.dart';
 
-import 'home.dart';
+import 'tabs.dart';
 import 'log.dart';
 
 Future<void> main() async {
@@ -29,7 +29,7 @@ class MxpyrdApp extends StatelessWidget {
         brightness: Brightness.dark,
         useMaterial3: true,
       ),
-      home: const HomePage(),
+      home: const TabsShell(),
     );
   }
 }

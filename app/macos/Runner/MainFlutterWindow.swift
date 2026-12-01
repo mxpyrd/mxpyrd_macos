@@ -1,3 +1,4 @@
+import AVFoundation
 import Cocoa
 import CoreMedia
 import CoreVideo
@@ -9,7 +10,8 @@ import VideoToolbox
 
 // 墨雪飘影远程 macOS 控制端（mxpyrd_macos）的原生部分，全部放在这一个文件里：
 // - MainFlutterWindow：窗口与插件注册
-// - CorePlugin：Flutter <-> Go 核心（Mxpyrdcore.framework，gomobile 生成）
+// - CorePlugin：Flutter <-> Go 核心（Mxpyrdcore.framework，gomobile 生成），多标签时每个连接一份
+// - AudioOut：对方声音（Go 解 Opus，AVAudioEngine 播放）
 // - VideoDecoder：VideoToolbox 硬件解码 H.264 / H.265，输出到 Flutter 纹理
 // 只做控制端（控制 Windows 和安卓），不做被控。
 
@@ -34,11 +36,26 @@ class MainFlutterWindow: NSWindow {
 
 // MARK: - Flutter <-> Go core
 
+/// One connection (one tab): the Go session, its decoder / texture and its sound output.
+final class Conn {
+  let id: Int
+  let session: MxpyrdcoreSession
+  let decoder: VideoDecoder
+  let textureId: Int64
+  let audio: AudioOut
+  init(id: Int, session: MxpyrdcoreSession, decoder: VideoDecoder, textureId: Int64, audio: AudioOut) {
+    self.id = id
+    self.session = session
+    self.decoder = decoder
+    self.textureId = textureId
+    self.audio = audio
+  }
+}
+
 final class CorePlugin: NSObject, FlutterStreamHandler {
   private var events: FlutterEventSink?
-  private var session: MxpyrdcoreSession?
-  private var decoder: VideoDecoder?
-  private var textureId: Int64 = -1
+  private var conns: [Int: Conn] = [:]
+  private var nextId = 1
   private let textures: FlutterTextureRegistry
   private weak var window: NSWindow?
   private var sleepAssertion: IOPMAssertionID = 0
@@ -87,9 +104,11 @@ final class CorePlugin: NSObject, FlutterStreamHandler {
     func i(_ k: String) -> Int { (a[k] as? NSNumber)?.intValue ?? 0 }
     func b(_ k: String) -> Bool { (a[k] as? Bool) ?? false }
     func s(_ k: String) -> String { (a[k] as? String) ?? "" }
-    let ss = session
+    let c = conns[i("sid")]
+    let ss = c?.session
     switch call.method {
     case "version": result(MxpyrdcoreVersion)
+    case "audioSupported": result(MxpyrdcoreAudioSupported())
     case "lastCrash":
       let t = lastCrashText
       lastCrashText = ""
@@ -108,8 +127,10 @@ final class CorePlugin: NSObject, FlutterStreamHandler {
     case "secureSet": Self.keychainSet(s("k"), s("v")); result(nil)
     case "secureDelete": Self.keychainDelete(s("k")); result(nil)
     case "connect": result(connect(peer: s("peer"), password: s("password"), a))
-    case "close": closeSession(); result(nil)
+    case "close": closeConn(i("sid")); result(nil)
     case "stats": result(ss?.statsText() ?? "")
+    case "audioText": result(ss?.audioText() ?? "")
+    case "setAudio": ss?.setAudio(b("on")); result(nil)
     case "peerIsMobile": result(ss?.peerIsMobile() ?? false)
     case "mouseMove": ss?.mouseMove(i("x"), ny: i("y")); result(nil)
     case "button": ss?.mouseButton(i("b"), down: b("down"), nx: i("x"), ny: i("y")); result(nil)
@@ -126,15 +147,16 @@ final class CorePlugin: NSObject, FlutterStreamHandler {
     case "lock": ss?.lockScreen(); result(nil)
     case "quality": ss?.setQuality(i("q")); result(nil)
     case "monitor": ss?.selectMonitor(i("i")); result(nil)
-    case "requestKey": decoder?.reset(); ss?.requestKey(); result(nil)
+    case "requestKey": c?.decoder.reset(); ss?.requestKey(); result(nil)
     default: result(FlutterMethodNotImplemented)
     }
   }
 
-  fileprivate func emit(_ type: String, _ data: [String: Any]) {
+  fileprivate func emit(_ sid: Int, _ type: String, _ data: [String: Any]) {
     DispatchQueue.main.async { [weak self] in
       var d = data
       d["type"] = type
+      d["sid"] = sid
       self?.events?(d)
     }
   }
@@ -152,15 +174,16 @@ final class CorePlugin: NSObject, FlutterStreamHandler {
     }
   }
 
-  private func connect(peer: String, password: String, _ a: [String: Any]) -> Int64 {
-    closeSession()
-    let dec = VideoDecoder(registry: textures) { [weak self] in self?.session?.requestKey() }
-    dec.log = { [weak self] m in self?.emit("log", ["message": m]) }
-    decoder = dec
-    textureId = textures.register(dec)
-    dec.textureId = textureId
+  /// Starts a new connection; returns ["sid", "texture"] (sid 0 on failure).
+  private func connect(peer: String, password: String, _ a: [String: Any]) -> [String: Any] {
+    let sid = nextId
+    nextId += 1
+    let dec = VideoDecoder(registry: textures) { [weak self] in self?.conns[sid]?.session.requestKey() }
+    dec.log = { [weak self] m in self?.emit(sid, "log", ["message": m]) }
+    let tex = textures.register(dec)
+    dec.textureId = tex
 
-    guard let o = MxpyrdcoreNewOptions() else { return -1 }
+    guard let o = MxpyrdcoreNewOptions() else { return ["sid": 0, "texture": -1] }
     o.mode = a["mode"] as? String ?? "auto"
     o.server = a["server"] as? String ?? ""
     o.token = a["token"] as? String ?? ""
@@ -174,21 +197,32 @@ final class CorePlugin: NSObject, FlutterStreamHandler {
     o.maxWidth = (a["maxWidth"] as? NSNumber)?.intValue ?? 0
     o.fps = (a["fps"] as? NSNumber)?.intValue ?? 30
     o.deviceName = a["deviceName"] as? String ?? "Mac"
+    o.audio = a["audio"] as? Bool ?? false
 
-    let l = Listener(owner: self, decoder: dec)
-    guard let s = MxpyrdcoreNewSession(l) else { return -1 }
-    session = s
+    let l = Listener(owner: self, sid: sid, decoder: dec)
+    guard let s = MxpyrdcoreNewSession(l) else {
+      dec.invalidate()
+      textures.unregisterTexture(tex)
+      return ["sid": 0, "texture": -1]
+    }
+    let out = AudioOut()
+    out.log = { [weak self] m in self?.emit(sid, "log", ["message": m]) }
+    s.setAudioOutput(out)
+    conns[sid] = Conn(id: sid, session: s, decoder: dec, textureId: tex, audio: out)
     s.connect(peer, password: password, opts: o)
-    return textureId
+    return ["sid": sid, "texture": tex]
   }
 
-  private func closeSession() {
-    session?.close()
-    session = nil
-    decoder?.invalidate()
-    decoder = nil
-    if textureId >= 0 { textures.unregisterTexture(textureId) }
-    textureId = -1
+  private func closeConn(_ sid: Int) {
+    guard let c = conns.removeValue(forKey: sid) else { return }
+    // Session.Close waits for the player to stop; keep it off the main thread.
+    let s = c.session
+    DispatchQueue.global().async {
+      s.close()
+      c.audio.close()
+    }
+    c.decoder.invalidate()
+    textures.unregisterTexture(c.textureId)
   }
 
   // MARK: Keychain (saved passwords of recent connections)
@@ -219,26 +253,146 @@ final class CorePlugin: NSObject, FlutterStreamHandler {
     SecItemDelete(keychainQuery(key) as CFDictionary)
   }
 
-  /// Receives callbacks from Go (any thread).
+  /// Receives callbacks from Go (any thread) for one connection.
   final class Listener: NSObject, MxpyrdcoreListenerProtocol {
     weak var owner: CorePlugin?
+    let sid: Int
     let decoder: VideoDecoder
-    init(owner: CorePlugin, decoder: VideoDecoder) {
+    init(owner: CorePlugin, sid: Int, decoder: VideoDecoder) {
       self.owner = owner
+      self.sid = sid
       self.decoder = decoder
     }
-    func onState(_ state: Int, message: String?) { owner?.emit("state", ["state": state, "message": message ?? ""]) }
+    func onState(_ state: Int, message: String?) { owner?.emit(sid, "state", ["state": state, "message": message ?? ""]) }
     func onScreen(_ width: Int, height: Int, monitors: Int) {
-      owner?.emit("screen", ["width": width, "height": height, "monitors": monitors])
+      owner?.emit(sid, "screen", ["width": width, "height": height, "monitors": monitors])
     }
     func onVideoFormat(_ codec: Int, width: Int, height: Int) {
       decoder.configure(codec: codec, width: width, height: height)
-      owner?.emit("format", ["codec": codec, "width": width, "height": height])
+      owner?.emit(sid, "format", ["codec": codec, "width": width, "height": height])
     }
     func onVideo(_ data: Data?, key: Bool) { if let d = data { decoder.push(d, key: key) } }
-    func onCursor(_ nx: Int, ny: Int, shape: Int) { owner?.emit("cursor", ["x": nx, "y": ny, "shape": shape]) }
-    func onClipboard(_ text: String?) { owner?.emit("clipboard", ["text": text ?? ""]) }
-    func onLog(_ message: String?) { owner?.emit("log", ["message": message ?? ""]) }
+    func onCursor(_ nx: Int, ny: Int, shape: Int) { owner?.emit(sid, "cursor", ["x": nx, "y": ny, "shape": shape]) }
+    func onClipboard(_ text: String?) { owner?.emit(sid, "clipboard", ["text": text ?? ""]) }
+    func onLog(_ message: String?) { owner?.emit(sid, "log", ["message": message ?? ""]) }
+  }
+}
+
+// MARK: - Sound output
+
+/// The remote sound: Go (Opus decode + jitter buffer) writes 48 kHz stereo
+/// float32 into a ring buffer, AVAudioEngine plays it on the default output.
+final class AudioOut: NSObject, MxpyrdcoreAudioOutputProtocol {
+  static let rate = 48000.0
+  private let capacity = 48000 / 4 // frames, 250 ms
+  private var ring: [Float]
+  private var readPos = 0
+  private var count = 0 // frames queued
+  private var lock = os_unfair_lock()
+  private var engine: AVAudioEngine?
+  private var node: AVAudioSourceNode?
+  private var observer: NSObjectProtocol?
+  var log: ((String) -> Void)?
+
+  override init() {
+    ring = [Float](repeating: 0, count: capacity * 2)
+    super.init()
+  }
+
+  func open() -> String {
+    close()
+    let e = AVAudioEngine()
+    guard let fmt = AVAudioFormat(standardFormatWithSampleRate: Self.rate, channels: 2) else { return "声音格式不支持" }
+    let n = AVAudioSourceNode(format: fmt) { [weak self] _, _, frameCount, abl -> OSStatus in
+      self?.render(Int(frameCount), UnsafeMutableAudioBufferListPointer(abl))
+      return noErr
+    }
+    e.attach(n)
+    e.connect(n, to: e.mainMixerNode, format: fmt)
+    e.prepare()
+    do {
+      try e.start()
+    } catch {
+      return "无法打开播放设备：\(error.localizedDescription)"
+    }
+    engine = e
+    node = n
+    // Output device changed (headphones plugged in, AirPods…): restart on the new one.
+    observer = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: e, queue: .main) { [weak self] _ in
+      guard let self = self, let e = self.engine else { return }
+      do {
+        try e.start()
+        self.log?("播放设备已变化，声音改从新设备输出")
+      } catch {
+        self.log?("播放设备变化后重新打开失败：\(error.localizedDescription)")
+      }
+    }
+    return ""
+  }
+
+  private func render(_ frames: Int, _ bufs: UnsafeMutableAudioBufferListPointer) {
+    guard bufs.count >= 2,
+          let l = bufs[0].mData?.assumingMemoryBound(to: Float.self),
+          let r = bufs[1].mData?.assumingMemoryBound(to: Float.self) else { return }
+    os_unfair_lock_lock(&lock)
+    let n = min(frames, count)
+    var p = readPos
+    for i in 0..<n {
+      l[i] = ring[p * 2]
+      r[i] = ring[p * 2 + 1]
+      p += 1
+      if p == capacity { p = 0 }
+    }
+    readPos = p
+    count -= n
+    os_unfair_lock_unlock(&lock)
+    for i in n..<frames {
+      l[i] = 0
+      r[i] = 0
+    }
+  }
+
+  func bufferFrames() -> Int { capacity }
+
+  func queued() -> Int {
+    os_unfair_lock_lock(&lock)
+    defer { os_unfair_lock_unlock(&lock) }
+    return count
+  }
+
+  func write(_ data: Data?) {
+    guard let d = data, !d.isEmpty else { return }
+    d.withUnsafeBytes { raw in
+      let src = raw.bindMemory(to: Float.self)
+      let frames = src.count / 2
+      os_unfair_lock_lock(&lock)
+      var w = (readPos + count) % capacity
+      let room = capacity - count
+      let n = min(frames, room)
+      for i in 0..<n {
+        ring[w * 2] = src[i * 2]
+        ring[w * 2 + 1] = src[i * 2 + 1]
+        w += 1
+        if w == capacity { w = 0 }
+      }
+      count += n
+      os_unfair_lock_unlock(&lock)
+    }
+  }
+
+  func close() {
+    if let o = observer {
+      NotificationCenter.default.removeObserver(o)
+      observer = nil
+    }
+    engine?.stop()
+    if let n = node { engine?.detach(n) }
+    engine = nil
+    node = nil
+    os_unfair_lock_lock(&lock)
+    readPos = 0
+    count = 0
+    os_unfair_lock_unlock(&lock)
   }
 }
 

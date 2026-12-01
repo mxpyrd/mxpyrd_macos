@@ -10,25 +10,52 @@ import 'keymap.dart';
 import 'log.dart';
 import 'settings.dart';
 
-/// The remote screen (macOS viewer): mouse and keyboard go straight to the
-/// remote Windows PC or Android phone, the toolbar sits on top.
+/// Height of the tab strip; in full screen the toolbar sits under it.
+const kTabStripHeight = 34.0;
+
+/// One remote screen (one tab of the macOS viewer): mouse and keyboard go
+/// straight to the remote Windows PC or Android phone, the toolbar sits on
+/// top. Only the tab in front ([active]) takes the keyboard and plays sound.
 class RemotePage extends StatefulWidget {
   const RemotePage({
     super.key,
     required this.peer,
     required this.password,
     required this.settings,
+    required this.active,
+    required this.onConnected,
+    required this.onState,
+    required this.onClosed,
+    required this.onChrome,
   });
   final String peer;
   final String password;
   final Settings settings;
+  final bool active;
+
+  /// First time the connection is up (save it in the recent list).
+  final VoidCallback onConnected;
+
+  /// Connection state changed (tab dot).
+  final void Function(int state) onState;
+
+  /// The connection ended: [message] is null when the user disconnected,
+  /// otherwise the reason. The tab is removed.
+  final void Function(bool everConnected, String? message) onClosed;
+
+  /// Full screen / toolbar shown, so the tab strip can follow.
+  final void Function(bool fullScreen, bool barShown) onChrome;
   @override
   State<RemotePage> createState() => _RemotePageState();
 }
 
 class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   final core = Core.instance;
+  CoreSession? sess;
   StreamSubscription<CoreEvent>? sub;
+  final _early = <CoreEvent>[]; // events that came before connect returned
+  bool _disposed = false;
+  bool _closedReported = false;
   int texture = -1;
   int state = CoreState.connecting;
   String status = '正在连接…';
@@ -41,14 +68,21 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   String stats = '';
   Timer? statsTimer;
 
+  // Sound: the user's toolbar switch for this tab; it only plays while the
+  // tab is in front.
+  bool audioSupported = false;
+  late bool audioOn = widget.settings.audio;
+  String audioText = '';
+
   // Window / toolbar.
   bool fullScreen = false;
-  bool barShown = true; // in full screen the bar hides until the pointer hits the top
+  bool barShown =
+      true; // in full screen the bar hides until the pointer hits the top
   Size viewport = Size.zero;
 
   // Input.
   final focus = FocusNode(debugLabel: 'remote');
-  late final keys = RemoteKeys((vk, down) => core.key(vk, down))
+  late final keys = RemoteKeys((vk, down) => sess?.key(vk, down))
     ..cmdAsCtrl = widget.settings.cmdAsCtrl;
   int _buttons = 0;
   double _scrollAcc = 0;
@@ -58,24 +92,91 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    sub = core.events.listen(_onEvent);
-    core.keepAwake(true);
+    sub = core.events.listen(_onAnyEvent);
     _start();
   }
 
   Future<void> _start() async {
     final name = await core.deviceName();
+    audioSupported = await core.audioSupported();
     Log.instance.add('连接 ${widget.peer}');
-    final t = await core.connect(
+    final s = await core.connect(
       widget.peer,
       widget.password,
-      widget.settings.coreOptions(deviceName: name),
+      widget.settings.coreOptions(
+        deviceName: name,
+        audio: audioSupported && audioOn && widget.active,
+      ),
     );
-    if (mounted) setState(() => texture = t);
+    if (_disposed) {
+      s.close();
+      return;
+    }
+    if (s.sid == 0) {
+      _reportClosed('无法创建连接');
+      return;
+    }
+    sess = s;
+    setState(() => texture = s.texture);
+    final early = List.of(_early);
+    _early.clear();
+    for (final e in early) {
+      if (e.data['sid'] == s.sid) _onEvent(e);
+    }
+  }
+
+  void _onAnyEvent(CoreEvent e) {
+    final s = sess;
+    if (s == null) {
+      if (e.type == 'state' || e.type == 'format' || e.type == 'screen') {
+        _early.add(e);
+      }
+      return;
+    }
+    if (e.data['sid'] == s.sid) _onEvent(e);
+  }
+
+  void _reportClosed(String? msg) {
+    if (_closedReported) return;
+    _closedReported = true;
+    widget.onClosed(everConnected, msg);
+  }
+
+  void _chrome() => widget.onChrome(fullScreen, barShown);
+
+  @override
+  void didUpdateWidget(RemotePage old) {
+    super.didUpdateWidget(old);
+    if (old.active == widget.active) return;
+    _applyAudio();
+    if (widget.active) {
+      sess?.requestKey();
+      focus.requestFocus();
+      _syncFullScreen();
+    } else {
+      keys.releaseAll();
+      _releaseButtons();
+    }
+  }
+
+  void _applyAudio() {
+    if (audioSupported) sess?.setAudio(audioOn && widget.active);
+  }
+
+  Future<void> _syncFullScreen() async {
+    final f = await core.isFullScreen();
+    if (!mounted) return;
+    if (f != fullScreen) {
+      setState(() {
+        fullScreen = f;
+        barShown = true;
+      });
+    }
+    _chrome();
   }
 
   void _onEvent(CoreEvent e) {
-    if (!mounted) return;
+    if (!mounted || _closedReported) return;
     final d = e.data;
     switch (e.type) {
       case 'state':
@@ -84,30 +185,46 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
           state = s;
           status = d['message'] as String? ?? '';
         });
+        widget.onState(s);
         if (s == CoreState.connected) {
+          if (!everConnected) widget.onConnected();
           everConnected = true;
-          Log.instance.add(status);
-          focus.requestFocus();
+          Log.instance.add('${widget.peer}：$status');
+          if (widget.active) focus.requestFocus();
           statsTimer ??= Timer.periodic(const Duration(seconds: 1), (_) async {
-            final t = await core.stats();
-            final m = await core.peerIsMobile();
+            final ss = sess;
+            if (ss == null) return;
+            final t = await ss.stats();
+            final m = await ss.peerIsMobile();
+            final a = audioSupported ? await ss.audioText() : '';
             if (!mounted) return;
             if (m != mobilePeer) {
-              Log.instance.add(m ? '对方是安卓手机：工具栏显示返回、主页、最近任务' : '对方是电脑');
+              Log.instance.add(
+                m
+                    ? '${widget.peer} 是安卓手机：工具栏显示返回、主页、最近任务'
+                    : '${widget.peer} 是电脑',
+              );
             }
             setState(() {
               stats = t;
               mobilePeer = m;
+              audioText = a;
             });
           });
         } else if (s == CoreState.closed) {
-          Log.instance.add(everConnected ? '连接已断开：$status' : '连接失败：$status');
-          _onClosed(status);
+          Log.instance.add(
+            everConnected
+                ? '${widget.peer} 连接已断开：$status'
+                : '${widget.peer} 连接失败：$status',
+          );
+          statsTimer?.cancel();
+          keys.releaseAll();
+          _reportClosed(status);
         }
         break;
       case 'format':
         Log.instance.add(
-          '画面：${d['codec'] == 2 ? 'H.265' : 'H.264'} ${d['width']}x${d['height']}',
+          '${widget.peer} 画面：${d['codec'] == 2 ? 'H.265' : 'H.264'} ${d['width']}x${d['height']}',
         );
         setState(() {
           video = Size(
@@ -130,38 +247,18 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _onClosed(String msg) async {
+  /// The user disconnects this tab.
+  void _leave() {
     statsTimer?.cancel();
     keys.releaseAll();
-    if (!mounted) return;
-    await showDialog(
-      context: context,
-      builder: (c) => AlertDialog(
-        title: Text(everConnected ? '连接已断开' : '连接失败'),
-        content: Text(msg),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(c),
-            child: const Text('确定'),
-          ),
-        ],
-      ),
-    );
-    _leave();
-  }
-
-  Future<void> _leave() async {
-    if (fullScreen) {
-      await core.toggleFullScreen();
-      fullScreen = false;
-    }
-    if (mounted) Navigator.of(context).pop(everConnected);
+    _releaseButtons();
+    _reportClosed(null);
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState s) {
     if (s == AppLifecycleState.resumed) {
-      core.requestKey();
+      if (widget.active) sess?.requestKey();
     } else {
       // Switched to another app: nothing may stay pressed on the remote.
       keys.releaseAll();
@@ -171,12 +268,13 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    _disposed = true;
     WidgetsBinding.instance.removeObserver(this);
     sub?.cancel();
     statsTimer?.cancel();
     keys.releaseAll();
-    core.close();
-    core.keepAwake(false);
+    _releaseButtons();
+    sess?.close();
     focus.dispose();
     super.dispose();
   }
@@ -211,13 +309,20 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   bool get _live => hasVideo && state == CoreState.connected;
 
   void _move(PointerEvent e) {
-    if (fullScreen && !barShown && e.localPosition.dy < 4) {
-      setState(() => barShown = true);
+    if (fullScreen) {
+      final y = e.localPosition.dy;
+      if (!barShown && y < 4) {
+        setState(() => barShown = true);
+        _chrome();
+      } else if (barShown && _buttons == 0 && y > kTabStripHeight + 40 + 24) {
+        setState(() => barShown = false);
+        _chrome();
+      }
     }
     if (!_live) return;
     if (!_inside(e.localPosition) && _buttons == 0) return;
     final (x, y) = _toRemote(e.localPosition);
-    core.mouseMove(x, y);
+    sess?.mouseMove(x, y);
   }
 
   static int _remoteButton(int bit) => switch (bit) {
@@ -236,7 +341,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       kMiddleMouseButton,
     ]) {
       final was = _buttons & bit != 0, isDown = now & bit != 0;
-      if (was != isDown) core.button(_remoteButton(bit), isDown, x, y);
+      if (was != isDown) sess?.button(_remoteButton(bit), isDown, x, y);
     }
     _buttons = now;
   }
@@ -246,7 +351,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     if (!_inside(e.localPosition)) return;
     if (_live) {
       final (x, y) = _toRemote(e.localPosition);
-      core.mouseMove(x, y);
+      sess?.mouseMove(x, y);
     }
     _buttonsChanged(e);
   }
@@ -258,7 +363,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       kSecondaryMouseButton,
       kMiddleMouseButton,
     ]) {
-      if (_buttons & bit != 0) core.button(_remoteButton(bit), false, 32767, 32767);
+      if (_buttons & bit != 0)
+        sess?.button(_remoteButton(bit), false, 32767, 32767);
     }
     _buttons = 0;
   }
@@ -269,7 +375,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     _scrollAcc += up;
     while (_scrollAcc.abs() >= 40) {
       final dir = _scrollAcc > 0 ? 1 : -1;
-      core.wheel(120 * dir);
+      sess?.wheel(120 * dir);
       _scrollAcc -= 40 * dir;
     }
   }
@@ -288,8 +394,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   // ---- toolbar actions -----------------------------------------------------
 
   void _tap(int vk) {
-    core.key(vk, true);
-    core.key(vk, false);
+    sess?.key(vk, true);
+    sess?.key(vk, false);
     focus.requestFocus();
   }
 
@@ -302,7 +408,15 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       fullScreen = f;
       barShown = true;
     });
+    _chrome();
     Log.instance.add(f ? '进入全屏' : '退出全屏');
+    focus.requestFocus();
+  }
+
+  void _toggleAudio() {
+    setState(() => audioOn = !audioOn);
+    _applyAudio();
+    Log.instance.add('${widget.peer} 声音：${audioOn ? '开' : '关'}');
     focus.requestFocus();
   }
 
@@ -319,9 +433,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
             autofocus: true,
             maxLines: 4,
             minLines: 1,
-            decoration: const InputDecoration(
-              hintText: '中文等非英文会通过对方剪贴板粘贴',
-            ),
+            decoration: const InputDecoration(hintText: '中文等非英文会通过对方剪贴板粘贴'),
           ),
         ),
         actions: [
@@ -336,7 +448,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         ],
       ),
     );
-    if (t != null && t.isNotEmpty) core.typeText(t);
+    if (t != null && t.isNotEmpty) sess?.typeText(t);
     focus.requestFocus();
   }
 
@@ -346,7 +458,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     if (t.isEmpty) {
       _toast('本机剪贴板没有文字');
     } else {
-      core.sendClipboard(t);
+      sess?.sendClipboard(t);
       _toast('已发送到对方剪贴板');
     }
     focus.requestFocus();
@@ -394,24 +506,23 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         _typeText();
         break;
       case 'sas':
-        core.sas();
+        sess?.sas();
         break;
       case 'taskmgr':
-        core.combo([VK.ctrl, VK.shift, VK.esc]);
+        sess?.combo([VK.ctrl, VK.shift, VK.esc]);
         break;
       case 'desktop':
-        core.combo([VK.win, 0x44]);
+        sess?.combo([VK.win, 0x44]);
         break;
       case 'lock':
-        core.lock();
+        sess?.lock();
         break;
       case 'refresh':
-        core.requestKey();
+        sess?.requestKey();
         break;
       case 'log':
-        Navigator.of(context).push(
-          MaterialPageRoute(builder: (_) => const LogPage()),
-        );
+        Navigator.of(context)
+            .push(MaterialPageRoute(builder: (_) => const LogPage()));
         return;
     }
     focus.requestFocus();
@@ -444,9 +555,6 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       onCanceled: () => focus.requestFocus(),
     );
     return MouseRegion(
-      onExit: (_) {
-        if (fullScreen) setState(() => barShown = false);
-      },
       child: Container(
         height: 40,
         color: const Color(0xFF202225),
@@ -468,27 +576,25 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
               btn(Icons.crop_square, '最近任务', () => _tap(VK.win)),
               const VerticalDivider(color: Colors.white24, width: 12),
             ],
-            menu<int>(
-              Icons.high_quality_outlined,
-              '画质',
-              const [
-                PopupMenuItem(value: 0, child: Text('流畅')),
-                PopupMenuItem(value: 1, child: Text('均衡')),
-                PopupMenuItem(value: 2, child: Text('清晰')),
-              ],
-              core.quality,
-            ),
-            if (monitors > 1)
-              menu<int>(
-                Icons.monitor,
-                '显示器',
-                [
-                  const PopupMenuItem(value: -1, child: Text('全部')),
-                  for (var i = 0; i < monitors; i++)
-                    PopupMenuItem(value: i, child: Text('显示器 ${i + 1}')),
-                ],
-                core.monitor,
+            if (audioSupported)
+              btn(
+                audioOn ? Icons.volume_up : Icons.volume_off,
+                audioText.isEmpty
+                    ? (audioOn ? '声音：开（点击关闭）' : '声音：关（点击打开）')
+                    : '$audioText（点击${audioOn ? '关闭' : '打开'}）',
+                _toggleAudio,
               ),
+            menu<int>(Icons.high_quality_outlined, '画质', const [
+              PopupMenuItem(value: 0, child: Text('流畅')),
+              PopupMenuItem(value: 1, child: Text('均衡')),
+              PopupMenuItem(value: 2, child: Text('清晰')),
+            ], (q) => sess?.quality(q)),
+            if (monitors > 1)
+              menu<int>(Icons.monitor, '显示器', [
+                const PopupMenuItem(value: -1, child: Text('全部')),
+                for (var i = 0; i < monitors; i++)
+                  PopupMenuItem(value: i, child: Text('显示器 ${i + 1}')),
+              ], (i) => sess?.monitor(i)),
             menu<String>(Icons.more_horiz, '操作', [
               const PopupMenuItem(value: 'clip', child: Text('发送本机剪贴板')),
               const PopupMenuItem(value: 'type', child: Text('输入文字…')),
@@ -496,7 +602,10 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                 const PopupMenuDivider(),
                 const PopupMenuItem(value: 'sas', child: Text('Ctrl+Alt+Del')),
                 const PopupMenuItem(value: 'taskmgr', child: Text('任务管理器')),
-                const PopupMenuItem(value: 'desktop', child: Text('显示桌面（Win+D）')),
+                const PopupMenuItem(
+                  value: 'desktop',
+                  child: Text('显示桌面（Win+D）'),
+                ),
                 const PopupMenuItem(value: 'lock', child: Text('锁定对方电脑')),
               ],
               const PopupMenuDivider(),
@@ -532,7 +641,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       final o = _origin, d = _drawn;
       return Focus(
         focusNode: focus,
-        autofocus: true,
+        autofocus: widget.active,
         onKeyEvent: _onKey,
         onFocusChange: (has) {
           if (!has) keys.releaseAll();
@@ -596,23 +705,27 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
-    return PopScope(
-      canPop: false,
-      onPopInvokedWithResult: (didPop, _) {
-        if (!didPop) _confirmLeave();
-      },
-      child: Scaffold(
-        backgroundColor: Colors.black,
-        body: fullScreen
-            ? Stack(
-                children: [
-                  Positioned.fill(child: _screen()),
-                  if (barShown)
-                    Positioned(left: 0, right: 0, top: 0, child: _bar()),
-                ],
-              )
-            : Column(children: [_bar(), Expanded(child: _screen())]),
-      ),
+    return Scaffold(
+      backgroundColor: Colors.black,
+      body: fullScreen
+          ? Stack(
+              children: [
+                Positioned.fill(child: _screen()),
+                if (barShown)
+                  Positioned(
+                    left: 0,
+                    right: 0,
+                    top: kTabStripHeight,
+                    child: _bar(),
+                  ),
+              ],
+            )
+          : Column(
+              children: [
+                _bar(),
+                Expanded(child: _screen()),
+              ],
+            ),
     );
   }
 }

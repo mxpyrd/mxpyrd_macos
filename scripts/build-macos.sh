@@ -12,12 +12,29 @@ BUILD=$(grep '^version:' app/pubspec.yaml | sed 's/.*+//')
 NAME="mxpy_rd_macos_universal_v${VERSION}${SUFFIX:-}"
 echo "== 墨雪飘影远程 macOS v${VERSION}（${NAME}）"
 
+# 0. libopus（对方声音的 Opus 解码），静态库，arm64 + x86_64 通用
+OPUS_VER=1.5.2
+OPUS_SHA=65c1d2f78b9f2fb20082c38cbe47c951ad5839345876e46941612ee87f9a7ce1
+if [ ! -f build/opus/lib/libopus.a ]; then
+  rm -rf build/opus-src && mkdir -p build/opus-src
+  curl -fsSL -o build/opus-src/opus.tar.gz "https://downloads.xiph.org/releases/opus/opus-${OPUS_VER}.tar.gz"
+  echo "${OPUS_SHA}  build/opus-src/opus.tar.gz" | shasum -a 256 -c -
+  tar xzf build/opus-src/opus.tar.gz -C build/opus-src
+  cmake -S "build/opus-src/opus-${OPUS_VER}" -B build/opus-src/b -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0 \
+    -DCMAKE_INSTALL_PREFIX="$ROOT/build/opus" -DBUILD_SHARED_LIBS=OFF -DOPUS_BUILD_PROGRAMS=OFF \
+    -DOPUS_BUILD_TESTING=OFF >/dev/null
+  cmake --build build/opus-src/b -j "$(sysctl -n hw.ncpu)" >/dev/null
+  cmake --install build/opus-src/b >/dev/null
+fi
+lipo -info build/opus/lib/libopus.a
+
 # 1. Go 核心 -> Mxpyrdcore.framework（gomobile，静态框架，arm64 + x86_64）
 MOBILE_VER=$(grep 'golang.org/x/mobile ' core/go.mod | awk '{print $2}')
 export PATH="$PATH:$(go env GOPATH)/bin"
 go install "golang.org/x/mobile/cmd/gomobile@${MOBILE_VER}" "golang.org/x/mobile/cmd/gobind@${MOBILE_VER}"
 rm -rf build/core && mkdir -p build/core
-(cd core && gomobile init && gomobile bind -target=macos -ldflags "-s -w" -trimpath \
+(cd core && gomobile init && gomobile bind -target=macos -tags opus -ldflags "-s -w" -trimpath \
   -o "$ROOT/build/core/Mxpyrdcore.xcframework" ./mobile)
 SLICE=$(find build/core/Mxpyrdcore.xcframework -maxdepth 1 -type d -name 'macos-*' | head -1)
 [ -n "$SLICE" ] || { echo "找不到 macOS 切片"; ls -R build/core; exit 1; }

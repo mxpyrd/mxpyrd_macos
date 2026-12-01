@@ -40,8 +40,16 @@ Go 语言及标准库 —— BSD-3-Clause
             children: [
               Text(name, style: Theme.of(context).textTheme.headlineSmall),
               const SizedBox(height: 8),
-              ListTile(contentPadding: EdgeInsets.zero, title: const Text('版本'), subtitle: Text(ver.isEmpty ? '—' : 'v$ver')),
-              const ListTile(contentPadding: EdgeInsets.zero, title: Text('作者'), subtitle: Text(author)),
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('版本'),
+                subtitle: Text(ver.isEmpty ? '—' : 'v$ver'),
+              ),
+              const ListTile(
+                contentPadding: EdgeInsets.zero,
+                title: Text('作者'),
+                subtitle: Text(author),
+              ),
               for (final (label, url) in links)
                 ListTile(
                   contentPadding: EdgeInsets.zero,

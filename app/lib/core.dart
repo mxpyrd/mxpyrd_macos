@@ -43,18 +43,31 @@ class Core {
   Future<String> version() async =>
       (await _m.invokeMethod<String>('version')) ?? '';
 
-  /// Returns the Flutter texture id the video is drawn into.
-  Future<int> connect(
+  /// Starts a new connection (one tab). Returns its session; sid 0 means
+  /// the native side could not create it.
+  Future<CoreSession> connect(
     String peer,
     String password,
     Map<String, Object?> options,
   ) async {
-    final id = await _m.invokeMethod<int>('connect', {
+    final r = await _m.invokeMapMethod<String, Object?>('connect', {
       'peer': peer,
       'password': password,
       ...options,
     });
-    return id ?? -1;
+    return CoreSession._(
+      (r?['sid'] as int?) ?? 0,
+      (r?['texture'] as int?) ?? -1,
+    );
+  }
+
+  /// This build can play the remote sound (built with libopus).
+  Future<bool> audioSupported() async {
+    try {
+      return (await _m.invokeMethod<bool>('audioSupported')) ?? false;
+    } catch (_) {
+      return false;
+    }
   }
 
   Future<String> deviceName() async =>
@@ -68,33 +81,8 @@ class Core {
     return [r.substring(0, i), r.substring(i + 1)];
   }
 
-  Future<void> close() => _m.invokeMethod('close');
-  Future<String> stats() async =>
-      (await _m.invokeMethod<String>('stats')) ?? '';
   Future<String> peerKind(String peer) async =>
       (await _m.invokeMethod<String>('peerKind', {'peer': peer})) ?? '';
-
-  /// The connected host is a phone (show Back / Home / Recents).
-  Future<bool> peerIsMobile() async =>
-      (await _m.invokeMethod<bool>('peerIsMobile')) ?? false;
-
-  void mouseMove(int nx, int ny) =>
-      _m.invokeMethod('mouseMove', {'x': nx, 'y': ny});
-  void button(int b, bool down, int nx, int ny) =>
-      _m.invokeMethod('button', {'b': b, 'down': down, 'x': nx, 'y': ny});
-  void click(int b, int nx, int ny) =>
-      _m.invokeMethod('click', {'b': b, 'x': nx, 'y': ny});
-  void wheel(int delta) => _m.invokeMethod('wheel', {'d': delta});
-  void key(int vk, bool down) =>
-      _m.invokeMethod('key', {'vk': vk, 'down': down});
-  void combo(List<int> vks) => _m.invokeMethod('combo', {'vks': vks.join(',')});
-  void typeText(String t) => _m.invokeMethod('typeText', {'t': t});
-  void sendClipboard(String t) => _m.invokeMethod('clipboard', {'t': t});
-  void sas() => _m.invokeMethod('sas');
-  void lock() => _m.invokeMethod('lock');
-  void quality(int level) => _m.invokeMethod('quality', {'q': level});
-  void monitor(int index) => _m.invokeMethod('monitor', {'i': index});
-  void requestKey() => _m.invokeMethod('requestKey');
 
   // --- macOS window / system ----------------------------------------------
   Future<void> keepAwake(bool on) =>
@@ -110,6 +98,45 @@ class Core {
       _m.invokeMethod('secureSet', {'k': k, 'v': v});
   Future<void> secureDelete(String k) =>
       _m.invokeMethod('secureDelete', {'k': k});
+}
+
+/// One connection (one tab): every call carries its sid.
+class CoreSession {
+  CoreSession._(this.sid, this.texture);
+  final int sid;
+  final int texture; // Flutter texture the video is drawn into
+
+  /// Events of this connection only.
+  Stream<CoreEvent> get events =>
+      Core.instance.events.where((e) => e.data['sid'] == sid);
+
+  Future<T?> _call<T>(String m, [Map<String, Object?>? a]) =>
+      _m.invokeMethod<T>(m, {'sid': sid, ...?a});
+
+  Future<void> close() => _call('close');
+  Future<String> stats() async => (await _call<String>('stats')) ?? '';
+  Future<String> audioText() async => (await _call<String>('audioText')) ?? '';
+  void setAudio(bool on) => _call('setAudio', {'on': on});
+
+  /// The connected host is a phone (show Back / Home / Recents).
+  Future<bool> peerIsMobile() async =>
+      (await _call<bool>('peerIsMobile')) ?? false;
+
+  void mouseMove(int nx, int ny) => _call('mouseMove', {'x': nx, 'y': ny});
+  void button(int b, bool down, int nx, int ny) =>
+      _call('button', {'b': b, 'down': down, 'x': nx, 'y': ny});
+  void click(int b, int nx, int ny) =>
+      _call('click', {'b': b, 'x': nx, 'y': ny});
+  void wheel(int delta) => _call('wheel', {'d': delta});
+  void key(int vk, bool down) => _call('key', {'vk': vk, 'down': down});
+  void combo(List<int> vks) => _call('combo', {'vks': vks.join(',')});
+  void typeText(String t) => _call('typeText', {'t': t});
+  void sendClipboard(String t) => _call('clipboard', {'t': t});
+  void sas() => _call('sas');
+  void lock() => _call('lock');
+  void quality(int level) => _call('quality', {'q': level});
+  void monitor(int index) => _call('monitor', {'i': index});
+  void requestKey() => _call('requestKey');
 }
 
 /// Windows virtual-key codes used by the toolbar.

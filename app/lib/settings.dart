@@ -21,6 +21,7 @@ class Settings {
   int maxWidth = 0; // 0 = full
   int fps = 30;
   bool cmdAsCtrl = true; // ⌘ 当作 Ctrl（⌘C = Ctrl+C）；关 = ⌘ 当作 Win 键
+  bool audio = true; // 播放对方的声音（只播当前标签）
 
   static const _k = 'settings_v1';
 
@@ -44,6 +45,7 @@ class Settings {
       s.maxWidth = m['maxWidth'] ?? s.maxWidth;
       s.fps = m['fps'] ?? s.fps;
       s.cmdAsCtrl = m['cmdAsCtrl'] ?? s.cmdAsCtrl;
+      s.audio = m['audio'] ?? s.audio;
     } catch (_) {}
     return s;
   }
@@ -66,12 +68,16 @@ class Settings {
         'maxWidth': maxWidth,
         'fps': fps,
         'cmdAsCtrl': cmdAsCtrl,
+        'audio': audio,
       }),
     );
   }
 
   /// Options passed to the Go core.
-  Map<String, Object?> coreOptions({required String deviceName}) => {
+  Map<String, Object?> coreOptions({
+    required String deviceName,
+    bool audio = false,
+  }) => {
     'mode': mode,
     'server': server,
     'token': token,
@@ -85,6 +91,7 @@ class Settings {
     'maxWidth': maxWidth,
     'fps': fps,
     'deviceName': deviceName,
+    'audio': audio,
   };
 }
 
@@ -354,9 +361,19 @@ class _SettingsPageState extends State<SettingsPage> {
             _section('键盘'),
             SwitchListTile(
               title: const Text('⌘ 当作 Ctrl'),
-              subtitle: const Text('开：⌘C / ⌘V 在远程就是 Ctrl+C / Ctrl+V；关：⌘ 当作 Win 键'),
+              subtitle: const Text(
+                '开：⌘C / ⌘V 在远程就是 Ctrl+C / Ctrl+V；关：⌘ 当作 Win 键',
+              ),
               value: s.cmdAsCtrl,
               onChanged: (v) => setState(() => s.cmdAsCtrl = v),
+            ),
+            SwitchListTile(
+              title: const Text('播放对方的声音'),
+              subtitle: const Text(
+                '需要电脑端 v1.19 及以上；连了多台时只播当前标签的声音，也可以在工具栏单独开关',
+              ),
+              value: s.audio,
+              onChanged: (v) => setState(() => s.audio = v),
             ),
             const Padding(
               padding: EdgeInsets.fromLTRB(16, 16, 16, 24),

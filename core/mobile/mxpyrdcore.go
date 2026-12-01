@@ -25,7 +25,7 @@ import (
 )
 
 // Version of the macOS viewer core (mxpyrd_macos).
-const Version = "0.1.0"
+const Version = "0.2.0"
 
 // DefaultLANPort is the desktop host's default listen port.
 const DefaultLANPort = "9527"
@@ -89,6 +89,9 @@ type Options struct {
 	FPS      int
 	// DeviceName is shown to the host user ("iPhone of ...").
 	DeviceName string
+	// Audio asks for the host's sound from the start (needs SetAudioOutput
+	// and a build with libopus).
+	Audio bool
 }
 
 // NewOptions returns options with sensible defaults.
@@ -105,6 +108,8 @@ type Session struct {
 	closed     atomic.Bool
 	path       string
 	jpegWarned atomic.Bool
+	audioOut   AudioOutput
+	audioWant  bool
 }
 
 // NewSession creates an idle session.
@@ -146,6 +151,7 @@ func (s *Session) Connect(peer, password string, opts *Options) {
 	ctx, cancel := context.WithCancel(context.Background())
 	s.mu.Lock()
 	s.cancel = cancel
+	s.audioWant = opts.Audio
 	s.mu.Unlock()
 	go s.run(ctx, peer, password, *opts)
 }
@@ -193,6 +199,10 @@ func (s *Session) run(ctx context.Context, peerText, password string, o Options)
 		Video:            &forwardFactory{s: s, h265: o.H265},
 		Codec:            o.Codec,
 		NoUDP:            o.NoUDP,
+	}
+	if b := s.audioBackend(); b != nil {
+		opts.Audio = b
+		opts.AudioEnabled = o.Audio
 	}
 
 	var client *session.Client
@@ -243,8 +253,13 @@ func (s *Session) run(ctx context.Context, peerText, password string, o Options)
 	}
 	s.mu.Lock()
 	s.client = client
+	want := s.audioWant
 	s.mu.Unlock()
 	client.Start()
+	// The tab may have been muted (sent to the back) while dialing.
+	if opts.Audio != nil && want != o.Audio {
+		client.SetAudioEnabled(want)
+	}
 	if o.MaxKbps > 0 || o.MaxWidth > 0 || o.FPS > 0 {
 		st := session.PresetSettings(1)
 		if o.MaxWidth > 0 {

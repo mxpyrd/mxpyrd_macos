@@ -4,16 +4,21 @@ import 'package:flutter/services.dart';
 import 'about.dart';
 import 'core.dart';
 import 'log.dart';
-import 'remote.dart';
 import 'settings.dart';
 
+/// The 主页 tab: connect by ID / IP, recent connections, settings.
 class HomePage extends StatefulWidget {
-  const HomePage({super.key});
+  const HomePage({super.key, required this.onOpen});
+
+  /// Opens a remote tab; false when none was opened (already connected,
+  /// too many tabs).
+  final bool Function(String peer, String password, Settings s, bool remember)
+  onOpen;
   @override
-  State<HomePage> createState() => _HomePageState();
+  State<HomePage> createState() => HomePageState();
 }
 
-class _HomePageState extends State<HomePage> {
+class HomePageState extends State<HomePage> {
   final peer = TextEditingController();
   final pwd = TextEditingController();
   bool remember = true;
@@ -26,6 +31,9 @@ class _HomePageState extends State<HomePage> {
     super.initState();
     _load();
   }
+
+  /// Reload settings and the recent list (after a tab connected or closed).
+  Future<void> reload() => _load();
 
   Future<void> _load() async {
     final s = await Settings.load();
@@ -70,16 +78,7 @@ class _HomePageState extends State<HomePage> {
       return;
     }
     if (!mounted) return;
-    final ok = await Navigator.of(context).push<bool>(
-      MaterialPageRoute(
-        builder: (_) =>
-            RemotePage(peer: target, password: password, settings: s),
-      ),
-    );
-    if (ok == true) {
-      await Recent.touch(target, remember ? password : null);
-    }
-    _load();
+    widget.onOpen(target, password, s, remember);
   }
 
   void _toast(String t) =>
@@ -102,8 +101,9 @@ class _HomePageState extends State<HomePage> {
           IconButton(
             icon: const Icon(Icons.info_outline),
             tooltip: '关于',
-            onPressed: () => Navigator.of(context)
-                .push(MaterialPageRoute(builder: (_) => const AboutPage())),
+            onPressed: () =>
+                Navigator.of(context)
+                    .push(MaterialPageRoute(builder: (_) => const AboutPage())),
           ),
           IconButton(
             icon: const Icon(Icons.article_outlined),
@@ -131,93 +131,98 @@ class _HomePageState extends State<HomePage> {
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 560),
           child: ListView(
-        padding: const EdgeInsets.all(24),
-        children: [
-          TextField(
-            controller: peer,
-            keyboardType: TextInputType.text,
-            decoration: InputDecoration(
-              labelText: '对方 ID 或 IP',
-              suffixIcon: IconButton(
-                icon: const Icon(Icons.content_paste),
-                tooltip: '粘贴对方复制的 ID 和密码',
-                onPressed: _pasteShare,
-              ),
-            ),
-          ),
-          TextField(
-            controller: pwd,
-            obscureText: !showPwd,
-            decoration: InputDecoration(
-              labelText: '密码',
-              suffixIcon: IconButton(
-                icon: Icon(showPwd ? Icons.visibility_off : Icons.visibility),
-                onPressed: () => setState(() => showPwd = !showPwd),
-              ),
-            ),
-            onSubmitted: (_) => _connect(),
-          ),
-          CheckboxListTile(
-            contentPadding: EdgeInsets.zero,
-            value: remember,
-            onChanged: (v) => setState(() => remember = v ?? true),
-            title: const Text('记住密码'),
-            controlAffinity: ListTileControlAffinity.leading,
-          ),
-          FilledButton(
-            onPressed: _connect,
-            child: const Padding(
-              padding: EdgeInsets.all(12),
-              child: Text('连接'),
-            ),
-          ),
-          const SizedBox(height: 8),
-          if (settings != null && settings!.server.isEmpty)
-            const Padding(
-              padding: EdgeInsets.only(top: 8),
-              child: Text(
-                '局域网可直接填 IP；连接 ID 前请在右上角设置里填写服务器地址和令牌。',
-                style: TextStyle(color: Colors.grey),
-              ),
-            ),
-          if (recent.isNotEmpty) ...[
-            const SizedBox(height: 24),
-            const Text('最近连接', style: TextStyle(fontWeight: FontWeight.w600)),
-            ...recent.map(
-              (r) => Dismissible(
-                key: ValueKey(r.peer),
-                direction: DismissDirection.endToStart,
-                background: Container(
-                  color: Colors.red,
-                  alignment: Alignment.centerRight,
-                  padding: const EdgeInsets.only(right: 16),
-                  child: const Icon(Icons.delete, color: Colors.white),
-                ),
-                onDismissed: (_) async {
-                  await Recent.remove(r.peer);
-                  _load();
-                },
-                child: ListTile(
-                  contentPadding: EdgeInsets.zero,
-                  leading: const Icon(Icons.devices),
-                  title: Text(r.peer),
-                  subtitle: Text('上次连接：${_ago(r.last)}'),
-                  onTap: () async {
-                    final pw = await Recent.password(r.peer);
-                    if (pw != null && pw.isNotEmpty) {
-                      _connect(r.peer, pw);
-                    } else {
-                      setState(() {
-                        peer.text = r.peer;
-                        pwd.clear();
-                      });
-                    }
-                  },
+            padding: const EdgeInsets.all(24),
+            children: [
+              TextField(
+                controller: peer,
+                keyboardType: TextInputType.text,
+                decoration: InputDecoration(
+                  labelText: '对方 ID 或 IP',
+                  suffixIcon: IconButton(
+                    icon: const Icon(Icons.content_paste),
+                    tooltip: '粘贴对方复制的 ID 和密码',
+                    onPressed: _pasteShare,
+                  ),
                 ),
               ),
-            ),
-          ],
-        ],
+              TextField(
+                controller: pwd,
+                obscureText: !showPwd,
+                decoration: InputDecoration(
+                  labelText: '密码',
+                  suffixIcon: IconButton(
+                    icon: Icon(
+                      showPwd ? Icons.visibility_off : Icons.visibility,
+                    ),
+                    onPressed: () => setState(() => showPwd = !showPwd),
+                  ),
+                ),
+                onSubmitted: (_) => _connect(),
+              ),
+              CheckboxListTile(
+                contentPadding: EdgeInsets.zero,
+                value: remember,
+                onChanged: (v) => setState(() => remember = v ?? true),
+                title: const Text('记住密码'),
+                controlAffinity: ListTileControlAffinity.leading,
+              ),
+              FilledButton(
+                onPressed: _connect,
+                child: const Padding(
+                  padding: EdgeInsets.all(12),
+                  child: Text('连接'),
+                ),
+              ),
+              const SizedBox(height: 8),
+              if (settings != null && settings!.server.isEmpty)
+                const Padding(
+                  padding: EdgeInsets.only(top: 8),
+                  child: Text(
+                    '局域网可直接填 IP；连接 ID 前请在右上角设置里填写服务器地址和令牌。',
+                    style: TextStyle(color: Colors.grey),
+                  ),
+                ),
+              if (recent.isNotEmpty) ...[
+                const SizedBox(height: 24),
+                const Text(
+                  '最近连接',
+                  style: TextStyle(fontWeight: FontWeight.w600),
+                ),
+                ...recent.map(
+                  (r) => Dismissible(
+                    key: ValueKey(r.peer),
+                    direction: DismissDirection.endToStart,
+                    background: Container(
+                      color: Colors.red,
+                      alignment: Alignment.centerRight,
+                      padding: const EdgeInsets.only(right: 16),
+                      child: const Icon(Icons.delete, color: Colors.white),
+                    ),
+                    onDismissed: (_) async {
+                      await Recent.remove(r.peer);
+                      _load();
+                    },
+                    child: ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      leading: const Icon(Icons.devices),
+                      title: Text(r.peer),
+                      subtitle: Text('上次连接：${_ago(r.last)}'),
+                      onTap: () async {
+                        final pw = await Recent.password(r.peer);
+                        if (pw != null && pw.isNotEmpty) {
+                          _connect(r.peer, pw);
+                        } else {
+                          setState(() {
+                            peer.text = r.peer;
+                            pwd.clear();
+                          });
+                        }
+                      },
+                    ),
+                  ),
+                ),
+              ],
+            ],
           ),
         ),
       ),
