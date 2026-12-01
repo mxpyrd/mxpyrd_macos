@@ -1,0 +1,55 @@
+# 墨雪飘影远程 macOS 控制端：在 GitHub 托管的 macOS 构建机上编译。
+# 主仓库在 CNB（https://cnb.cool/mxpy/lan_rd_macos），这里只是构建与发布用的副本。
+# - 推送分支：编译测试包，产物在本次运行的 Artifacts 里
+# - 推送 v* 标签：编译并作为预发布上传到 GitHub Release
+name: macOS 构建
+
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      suffix:
+        description: '测试包后缀，例如 -test1（留空则无后缀）'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: core/go.mod
+          cache-dependency-path: core/go.sum
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: 3.50.1
+          cache: true
+
+      - name: 构建
+        env:
+          SUFFIX: ${{ github.event.inputs.suffix || (startsWith(github.ref, 'refs/tags/') && '' || '-test') }}
+        run: scripts/build-macos.sh
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mxpy_rd_macos
+          path: dist/*
+          retention-days: 14
+
+      - name: 发布到 GitHub Release（预发布）
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v3
+        with:
+          files: dist/*
+          prerelease: true

@@ -1,0 +1,14 @@
+// Application-level settings for the Runner target.
+
+// 程序文件名（.app 名字用英文，显示名见 Info.plist 的 CFBundleDisplayName）
+PRODUCT_NAME = mxpyrd
+
+// The application's bundle identifier
+PRODUCT_BUNDLE_IDENTIFIER = cn.mxpy.rd.macos
+
+// The copyright displayed in application information
+PRODUCT_COPYRIGHT = Copyright © 2026 墨雪飘影. GPL-3.0.
+
+// Go 核心：scripts/build-macos.sh 用 gomobile 生成静态框架后放到 macos/Frameworks/
+FRAMEWORK_SEARCH_PATHS = $(inherited) $(PROJECT_DIR)/Frameworks
+OTHER_LDFLAGS = $(inherited) -framework Mxpyrdcore -lresolv

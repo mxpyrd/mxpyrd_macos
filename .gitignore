@@ -1,0 +1,11 @@
+dist/
+build/
+app/build/
+app/.dart_tool/
+app/.flutter-plugins*
+app/macos/Frameworks/
+app/macos/Flutter/ephemeral/
+app/macos/Pods/
+.DS_Store
+*.iml
+.idea/
